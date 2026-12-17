@@ -16,6 +16,7 @@ from datetime import timedelta
 import pendulum
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import Variable, dag, task
+from airflow.timetables.interval import CronDataIntervalTimetable
 
 from ingest.alertes import ecrire_alerte  # module léger : pas d'accès réseau ni base à l'import
 
@@ -40,7 +41,10 @@ default_args = {
 @dag(
     dag_id="pipeline_meteo",
     description="Open-Meteo + PostgreSQL -> staging -> integration -> mart, une fois par jour",
-    schedule="@daily",
+    # Airflow 3 : "@daily" seul donne un intervalle VIDE (start = end = l'heure du run).
+    # CronDataIntervalTimetable donne un vrai jour [J 00:00, J+1 00:00[ : c'est ce que lisent nos tâches,
+    # pour le run planifié, le run manuel (la veille complète) et le backfill.
+    schedule=CronDataIntervalTimetable("@daily", timezone="UTC"),
     start_date=pendulum.datetime(2026, 12, 1, tz="UTC"),   # fixe, en UTC
     catchup=False,                                          # le passé se rattrape par backfill explicite
     max_active_runs=1,                                      # deux runs ne chargent jamais en même temps
@@ -74,8 +78,10 @@ def pipeline_meteo():
 
     @task
     def extraire_commandes(data_interval_start=None, data_interval_end=None) -> dict:
-        from ingest.orchestrable import extraire_commandes as extraire
+        from ingest.orchestrable import extraire_commandes as extraire, source_desactivee
         verifier_panne_simulee()
+        if not Variable.get("meteo_config", deserialize_json=True).get("commandes", False):
+            return source_desactivee("commandes", data_interval_start, data_interval_end)
         return extraire(data_interval_start, data_interval_end)
 
     @task
