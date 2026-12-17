@@ -1,166 +1,128 @@
-# m1-ingestion – séance 4 : le pipeline orchestré par Airflow
+# Projet fil rouge — Élus municipaux 2026
 
-Le pipeline des TP 1 à 3 (Open-Meteo + PostgreSQL → staging → integration → mart) tourne chaque jour dans Airflow,
-via le DAG `dags/pipeline_meteo.py`. Chaque tâche lit son **intervalle logique** (`data_interval_start` / `end`),
-jamais l'heure courante. On peut donc rejouer n'importe quel jour, sans doublon.
+Mastère 1 IA & Data · Ingénierie des données & pipelines SQL
 
-## Arborescence
+## 1. Sujet
+
+**Profil des conseillers municipaux élus en mars 2026.**
+
+Question métier : les conseils municipaux issus des élections de mars 2026 sont-ils représentatifs, et l'accès aux fonctions exécutives (maire, adjoint) est-il aussi équilibré que l'accès au mandat de conseiller ?
+
+Axes d'analyse :
+- **Parité** : part des femmes selon la fonction (conseiller, adjoint, maire)
+- **Âge** : âge au début du mandat selon la catégorie socio-professionnelle et le sexe
+- **Catégories socio-professionnelles** : poids des retraités, des cadres, des agriculteurs…
+- **Territoire** : écarts entre départements et types de territoire
+- **Temps** : rythme des prises de fonction après les deux tours (15 et 22 mars 2026)
+
+## 2. Source et licence
+
+| Élément | Valeur |
+|---|---|
+| Jeu de données | Répertoire national des élus (RNE) |
+| Producteur | Ministère de l'Intérieur |
+| Lien | https://www.data.gouv.fr/datasets/repertoire-national-des-elus-1 |
+| Licence | Licence Ouverte / Open Licence 2.0 (Etalab) |
+| Mise à jour | Trimestrielle |
+| Fichier utilisé | `elus-conseiller-municipal-cm.csv` (conseillers municipaux) |
+| Volume source | 510 195 lignes, 16 colonnes |
+
+Le fichier CSV n'est pas versionné dans ce dépôt (65 Mo, données nominatives). Il est téléchargeable à l'adresse ci-dessus.
+
+## 3. Environnement
+
+- **SGBD** : PostgreSQL hébergé sur **Supabase** (base partagée par le groupe)
+- **Client SQL** : DBeaver
+- **Visualisation** : Power BI
+- **Versionnement** : Git / GitHub
+
+## 4. Architecture des données (médaillon)
+
+| Couche | Schéma | Contenu |
+|---|---|---|
+| Bronze | `bronze` | Données brutes importées telles quelles depuis le CSV (`bronze_conseillers_municipal`) |
+| Silver | `silver` | Données nettoyées, typées et dédoublonnées (`conseillers_municipaux`) |
+| Gold | `gold` | Modèle en étoile pour l'analyse |
+
+## 5. Nettoyage (bronze → silver)
+
+Le bronze n'est jamais modifié : le nettoyage est appliqué lors de la création du silver.
+
+- **Typage maîtrisé** : conversion de toutes les colonnes en texte, puis typage explicite des dates ; rétablissement des zéros de tête des codes commune et département
+- **Standardisation** : renommage des colonnes, suppression des espaces, chaînes vides → NULL
+- **Valeurs manquantes** :
+  - département absent (3 530 lignes d'outre-mer) → déduit du code commune
+  - fonction absente (356 627 lignes) → « Conseiller municipal » (simple conseiller, pas une donnée manquante)
+  - nom « NA » conservé : c'est un vrai nom, pas une valeur manquante
+- **Doublons** : aucun doublon exact. Sur 731 identités (nom, prénom, date de naissance) répétées :
+  - 711 cumuls de fonctions dans une même commune → conservés
+  - 1 vrai doublon → seule la ligne la plus récente est gardée
+  - 19 identités dans des communes différentes → conservées et signalées (`flag_homonyme`)
+- **Valeurs aberrantes** : 10 dates de naissance antérieures à 1910 (valeurs par défaut 01/01/1900, fautes de saisie) → NULL et signalées (`flag_naissance_aberrante`)
+
+Résultat : 510 195 lignes en bronze → 510 194 lignes en silver (1 ligne retirée).
+
+## 6. Schéma en étoile (gold)
 
 ```
-m1-ingestion/
-├── dags/pipeline_meteo.py              le DAG : QUAND et DANS QUEL ORDRE (aucune logique métier)
-├── ingest/
-│   ├── intervalle.py                   vérifie [start, end[ et le passe en UTC
-│   ├── meteo_hourly.py                 Open-Meteo pour UNE date (start_date / end_date)
-│   ├── pg_commandes.py                 PostgreSQL : fetch_between(start, end) + fetch_since(watermark)
-│   ├── orchestrable.py                 étapes appelées par le DAG : extraire, valider, charger_staging
-│   ├── alertes.py                      callback d'échec -> data/alertes.log
-│   ├── db.py, http.py, store.py,       code des séances 1 à 3 (inchangé)
-│   └── validate.py, meteo.py, quality_report.py
-├── transform/
-│   ├── integration_meteo_intervalle.sql   MERGE staging -> integration, filtré sur [:debut, :fin[
-│   ├── mart_temperature_intervalle.sql    MERGE integration -> mart, filtré sur [:debut, :fin[
-│   ├── orchestrable.py                 integration(), mart(), rapport() avec l'intervalle
-│   └── run.py, *.sql (séance 3)        inchangés
-└── tests/                              18 tests, sans Airflow*, sans réseau ni base
-```
-\* `test_dag_import.py` vérifie le DAG si Airflow est installé ; sinon il est ignoré.
-
-## Lancer
-
-Dans le dossier `airflow/` (compose de la séance 4), trois ajouts au bloc `x-airflow-common` :
-
-```yaml
-  environment:
-    _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-oracledb requests pydantic python-dotenv psycopg[binary]}
-    PG_DSN: ${PG_DSN}                      # défini dans airflow/.env, jamais dans Git
-    AIRFLOW_VAR_METEO_CONFIG: '{"lieux": {"paris": [48.85, 2.35], "lyon": [45.76, 4.84], "marseille": [43.30, 5.37]}}'
-  volumes:
-    - ../m1-ingestion/dags:/opt/airflow/dags/m1
+                     dim_date
+                         |
+dim_cat_socio_prof — fact_mandat_fonction — dim_elu
+                    /                     \
+            dim_commune               dim_fonction
 ```
 
-Dans `airflow/.env` (non commité) :
-`PG_DSN=postgresql://<utilisateur>:<mot_de_passe>@host.docker.internal:5432/shop`
+| Table | Clé primaire | Contenu |
+|---|---|---|
+| `fact_mandat_fonction` | (`sk_date_snapshot`, `sk_elu`, `sk_commune`, `sk_fonction`) | 1 ligne = 1 élu exerçant 1 fonction dans 1 commune. Mesures : `nb_mandat`, `age_debut_mandat` |
+| `dim_elu` | `sk_elu` | Nom, prénom, sexe, date et année de naissance, nationalité |
+| `dim_commune` | `sk_commune` | Commune, département, collectivité, type de territoire |
+| `dim_fonction` | `sk_fonction` | Libellé, type de fonction, rang d'adjoint, exécutif ou non |
+| `dim_cat_socio_prof` | `sk_csp` | Catégorie socio-professionnelle et groupe |
+| `dim_date` | `sk_date` | Date, jour, mois, trimestre, année, week-end |
+
+Clés étrangères de la table de faits : `sk_elu`, `sk_commune`, `sk_fonction`, `sk_csp`, et trois liens vers `dim_date` (`sk_date_snapshot`, `sk_date_debut_mandat`, `sk_date_debut_fonction`).
+
+Schéma relationnel : `docs/schema_relationnel.png`
+
+## 7. Les 6 critères
+
+| Critère | Mise en œuvre |
+|---|---|
+| Tables reliées | 1 table de faits et 5 dimensions reliées par clés primaires et étrangères |
+| Dates | Dates de début de mandat, de début de fonction et d'extraction, reliées à `dim_date` |
+| Catégories | Sexe, nationalité, catégorie socio-professionnelle, type de fonction, type de territoire |
+| Hiérarchies | Commune → département ; CSP → groupe CSP ; fonction → type de fonction ; jour → mois → trimestre → année |
+| Volume | 510 195 lignes source, passage à environ 10 M lignes prévu (jalon 2) |
+| Licence | Licence Ouverte / Open Licence 2.0 |
+
+## 8. Arborescence du dépôt
 
 ```
-docker compose up airflow-init && docker compose up -d
+Projet_election_conseiller_municipal/
+├── README.md
+├── sql/
+│   ├── SilverCreation.sql      nettoyage et création du silver
+│   ├── SilverControle.sql      contrôles qualité du silver
+│   └── Nettoyage_slicer.sql    diagnostic qualité du bronze
+└── docs/
+    └── schema_relationnel.png  (à ajouter)
 ```
 
-Variables Airflow utilisées : `meteo_config` (liste des lieux, JSON) et `simulate_failure` (`true` / `false`).
-Les identifiants restent dans l'environnement du compose, jamais dans le DAG ni dans Git.
+## 9. Avancement
 
-Tests : `python -m pytest -q`
+- [x] Choix du sujet et du jeu de données
+- [x] Import des données brutes (bronze)
+- [x] Nettoyage, dédoublonnage et contrôles (silver)
+- [x] Modèle en étoile (gold)
+- [ ] Génération du volume à environ 10 M lignes (`01_generation_volume.sql`)
+- [ ] Requêtes SQL avancées : classement, LAG/LEAD, NTILE, fenêtre glissante, CTE récursive, CTE enchaînées (`02_requetes_avancees.sql`)
+- [ ] Index et benchmark avant / après (`03_index.sql`, `docs/rapport_performance.md`)
+- [ ] Tableau de bord Power BI
+- [ ] Installation de dbt
 
-## Le graphe
+## 10. Difficultés rencontrées
 
-```
-oracle_disponible ─┬─> extraire_meteo (x lieux) ─> valider (x lieux) ─┐
-lieux ─────────────┘                                                    ├─> charger_staging ─> y_a_t_il_des_donnees ?
-oracle_disponible ───> extraire_commandes ───────> valider_commandes ──┘        ├─> transformer_integration ─> construire_mart ─┐
-                                                                                 └─> rien_a_charger ─────────────────────────────┴─> rapport
-```
-> Capture de la vue Graph : `docs/graph.png` *(à ajouter)*
-
-- **Mapping dynamique** : une tâche `extraire_meteo` par lieu de la Variable `meteo_config`.
-- **Branchement** : s'il n'y a aucune ligne nouvelle en staging, on saute integration et mart.
-- **Jonction** : `rapport` a `trigger_rule="none_failed_min_one_success"`. Sans ça, il serait sauté quand une branche est sautée.
-- **XCom** ne transporte que des chemins (`/opt/airflow/data/raw/...json`) et des compteurs. Les données passent par les fichiers et le staging.
-
-## Partie 1 – Connecteurs orchestrables
-
-| Source | Paramètre | Rejouable ? |
-| --- | --- | --- |
-| Open-Meteo | `start_date` / `end_date` = jour de `data_interval_start` | Oui : demander « le 5 décembre » redonne le 5 décembre |
-| PostgreSQL `commandes` | `WHERE updated_at >= :start AND updated_at < :end` | Oui, mais on ne voit que la **dernière version** de chaque commande (voir la question plus bas) |
-
-Le watermark (`fetch_since` + table `checkpoints`) reste pour un lancement à la main. Le DAG et le backfill utilisent l'intervalle.
-
-Tests qui le prouvent : `test_fetch_between_envoie_l_intervalle_demande`, `test_extraire_meteo_demande_le_jour_de_l_intervalle`,
-`test_une_journee_donne_une_ligne_par_heure`.
-
-## Fiabilité : valeurs choisies et pourquoi
-
-| Paramètre | Valeur | Pourquoi |
-| --- | --- | --- |
-| `retries` | 3 | Une coupure passagère (réseau, redémarrage d'Oracle) dure rarement plus de quelques minutes. 10 retries retarderaient l'alerte de près d'une heure pour une vraie panne. |
-| `retry_delay` + `retry_exponential_backoff` | 30 s, puis environ 60 s et 120 s | On laisse à la source le temps de revenir, sans l'inonder de requêtes. |
-| `max_retry_delay` | 10 min | Plafond : le backoff ne grandit pas sans fin. |
-| `execution_timeout` | 10 min | Une journée = 3 lieux × 24 h + les commandes du jour : quelques secondes en temps normal. Au-delà de 10 min, la tâche est bloquée, pas en train de travailler. |
-| `on_failure_callback` | `ecrire_alerte` | Dans `default_args`, donc appelé pour chaque tâche, seulement après le dernier retry. |
-| Sensor `oracle_disponible` | `mode="reschedule"`, poke 30 s, timeout 10 min | Il libère le worker entre deux essais. Après 10 min, on considère que la base est vraiment absente. |
-| `dagrun_timeout` | 1 h | Pire cas des tâches avec retries, environ 30 min. Au-delà, un run bloque celui du lendemain. |
-| `max_active_runs` | 1 | Deux runs (par exemple pendant un backfill) n'écrivent jamais en même temps dans le staging. |
-
-Deux niveaux de retry : `ingest/http.py` réessaie déjà les erreurs HTTP en quelques secondes (micro-coupures).
-Les retries Airflow couvrent les pannes plus longues : base arrêtée, réseau coupé.
-
-## Partie 3 – Démonstrations
-
-### 3.1 Run nominal
-- Trigger manuel → tout vert. *(capture `docs/run_nominal.png` + ligne `RAPPORT {...}` des logs de `rapport`)*
-- Clear sur `charger_staging` (avec l'aval) → `inseres: 0`, branche `rien_a_charger`. *(capture)*
-  C'est normal : chaque objet a déjà son `payload_hash` en staging, la contrainte UNIQUE compte des doublons.
-
-### 3.2 Panne
-Comportement attendu (Variable `simulate_failure=true`, `docker stop m1-postgres` ou réseau coupé) :
-1. Logs : `up_for_retry`, puis des délais croissants (environ 30 s, 60 s, 120 s).
-2. Après le 4e essai : `failed`, avec une ligne dans `data/alertes.log`.
-3. L'aval passe en `upstream_failed`.
-4. On corrige (`simulate_failure=false`, `docker start m1-postgres`…), on fait **Clear** sur la tâche échouée, et le run repart.
-   Dans les logs d'extraction, la date est celle du run (par exemple `2026-12-16`), pas celle de la reprise.
-
-*(coller ici les lignes de logs et le contenu de `alertes.log`)*
-
-### 3.3 Backfill
-```
-docker compose run --rm airflow-cli airflow backfill create --dag-id pipeline_meteo --from-date <J-7> --to-date <J-1>
-```
-Requête à lancer avant le backfill, après, puis après la relance :
-```sql
-SELECT TRUNC(CAST(observed_at AT TIME ZONE 'UTC' AS DATE)) AS jour, COUNT(*) FROM integration.meteo GROUP BY 1 ORDER BY 1;
-SELECT jour, COUNT(*) FROM mart.temperature_jour GROUP BY jour ORDER BY jour;
-```
-Attendu : 72 lignes par jour en integration (3 lieux × 24 h), 3 par jour en mart. **La relance ne change aucun count.**
-
-| | integration (total) | mart (total) |
-| --- | --- | --- |
-| Avant | … | … |
-| Après backfill | … | … |
-| Après relance | … | … |
-
-Pourquoi zéro doublon : staging → `UNIQUE (source, external_id, payload_hash)`, integration → MERGE sur
-`(latitude, longitude, observed_at)`, mart → MERGE sur `(jour, latitude, longitude)`. Et aucune tâche ne lit `now()`.
-
-### Question PostgreSQL
-*Le backfill du 5 décembre relit `updated_at` entre le 5 et le 6. Une commande est créée le 5 et modifiée le 8.*
-
-- **Dans quel run arrive-t-elle ?** Dans le run du **8**. PostgreSQL ne garde que la dernière version de la ligne :
-  son `updated_at` vaut maintenant le 8. Le backfill du 5, lancé après le 8, ne la voit donc plus.
-- **Dans les deux ?** Seulement si le run du 5 a tourné **avant** la modification, comme le run quotidien du 6 à 00:00.
-  Il a alors chargé la version du 5, et le run du 8 charge la version du 8. Ce sont deux lignes différentes en staging
-  (`commandes_raw` garde une ligne par version, avec un `payload_hash` différent). Un backfill fait plus tard ne
-  retrouve pas la version du 5 : **on ne peut rejouer que ce qui a été stocké en staging.**
-- **En integration, combien de lignes ?** **Une seule.** Le MERGE se fait sur la clé métier (l'id de la commande).
-  Il garde la version la plus récente (`updated_at` le plus grand), même si les runs passent dans le désordre (backfill du 5 après le run du 8).
-
-## Runbook – « le DAG a échoué cette nuit, que faire ? »
-
-1. **Où regarder**
-   - `data/alertes.log` : quelle tâche, quel run, quelle exception.
-   - Interface Airflow → `pipeline_meteo` → le run en rouge → la tâche `failed` → Logs (les 4 essais).
-   - `docker compose ps` : tous les conteneurs `healthy` ? `docker ps` : `oracle-free` et `m1-postgres` tournent ?
-2. **Trouver la cause**
-   - `ORA-…` / sensor en timeout → Oracle arrêté : `docker start oracle-free`.
-   - `connection refused` sur PostgreSQL → `docker start m1-postgres`.
-   - `HTTP 5xx` / timeout réseau → API ou réseau : réessayer plus tard.
-   - `PermanentError HTTP 4xx` → c'est notre erreur (paramètre, URL) : corriger le code d'abord.
-   - `Panne simulée` → remettre la Variable `simulate_failure` à `false`.
-3. **Relancer** : une fois la cause corrigée, faire **Clear** sur la tâche échouée, avec l'aval coché.
-   Le run reprend avec **son** intervalle logique. C'est sans danger : tout est idempotent.
-   Plusieurs jours manqués : `airflow backfill create --from-date … --to-date …`.
-4. **Quand NE PAS relancer**
-   - La cause n'est pas corrigée : on refait seulement les 4 essais.
-   - Erreur 4xx ou erreur de code : relancer ne change rien.
-   - Une tâche est encore `running` ou un backfill est en cours (`max_active_runs=1`) : attendre.
-   - Des rejets anormaux (taux de rejet élevé dans `python -m ingest.quality_report meteo`) : comprendre avant de recharger.
-5. **Après** : vérifier le `RAPPORT` (72 lignes par jour en integration, 3 en mart), puis noter l'incident.
+- **Types devinés à l'import** : DBeaver a typé certaines colonnes en numérique (erreur `btrim(bigint)`), d'où la conversion explicite en texte avant nettoyage.
+- **Faux doublons** : la plupart des identités répétées sont des cumuls de fonctions légitimes, pas des erreurs.
+- **Valeurs aberrantes** : dates de naissance par défaut ou mal saisies, neutralisées plutôt que supprimées.

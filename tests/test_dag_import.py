@@ -23,3 +23,13 @@ def test_le_dag_se_charge_et_a_toutes_ses_etapes():
     assert t.retries == 3 and t.retry_exponential_backoff and t.on_failure_callback
     assert dag.get_task("rapport").trigger_rule == "none_failed_min_one_success"
     assert dag.get_task("oracle_disponible").mode == "reschedule"
+
+
+def test_un_run_manuel_couvre_la_veille_entiere():
+    """Le piège d'Airflow 3 : avec "@daily" seul, start == end et nos tâches refusent l'intervalle."""
+    import pendulum
+    from airflow.models import DagBag
+    dag = DagBag(dag_folder=str(DAGS), include_examples=False).get_dag("pipeline_meteo")
+    intervalle = dag.timetable.infer_manual_data_interval(run_after=pendulum.datetime(2026, 12, 17, 14, 59, tz="UTC"))
+    assert intervalle.start == pendulum.datetime(2026, 12, 16, tz="UTC")
+    assert intervalle.end == pendulum.datetime(2026, 12, 17, tz="UTC")
