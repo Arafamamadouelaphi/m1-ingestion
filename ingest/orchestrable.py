@@ -56,6 +56,14 @@ def extraire_commandes(start, end, conn=None) -> dict:
     return {"source": "commandes", "chemin": chemin, "nb": len(lignes), "jour": str(start.date())}
 
 
+def source_desactivee(source: str, start, end) -> dict:
+    """Source coupée dans la config : un fichier vide, pour que la suite du DAG reste la même."""
+    start, end = verifier_intervalle(start, end)
+    chemin = _ecrire(data_dir() / "raw" / source / f"{start.date()}.json", [])
+    log.info("%s désactivée dans la config : rien à extraire pour [%s, %s[", source, start, end)
+    return {"source": source, "chemin": chemin, "nb": 0, "jour": str(start.date())}
+
+
 # ---------- 2. Validation : on sépare les valides des rejets, dans deux fichiers ----------
 
 def valider(extrait: dict) -> dict:

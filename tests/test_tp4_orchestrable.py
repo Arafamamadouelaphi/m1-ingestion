@@ -77,6 +77,13 @@ def test_extraire_meteo_demande_le_jour_de_l_intervalle(tmp_path, monkeypatch):
     assert json.loads(Path(res["chemin"]).read_text())[0]["external_id"] == "paris@2026-12-05T00:00"
 
 
+def test_source_desactivee_donne_un_fichier_vide_du_bon_jour(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    res = orchestrable.source_desactivee("commandes", DEBUT, FIN)
+    assert res["nb"] == 0 and res["jour"] == "2026-12-05"
+    assert json.loads(Path(res["chemin"]).read_text()) == []
+
+
 # ------------------------------------------------------------------ validation : fichiers et compteurs
 
 def test_valider_separe_valides_et_rejets(tmp_path):
